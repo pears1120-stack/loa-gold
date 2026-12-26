@@ -1,0 +1,63 @@
+name: 로스트아크 레벨 전투력 업데이트
+on:
+  schedule:
+    - cron: "7 14 * * *"   # 한국 시간 23:07
+  workflow_dispatch:
+  push:
+    paths: ["names.txt"]
+permissions:
+  contents: write
+concurrency: update
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 공식 API에서 읽기
+        env:
+          LOSTARK_KEY: ${{ secrets.LOSTARK_KEY }}
+        run: |
+          cat > /tmp/update.py <<'PY'
+          import json, os, sys, time, urllib.error, urllib.parse, urllib.request
+          HOST = os.environ.get("LOSTARK_HOST", "https://developer-lostark.game.onstove.com")
+          key = os.environ.get("LOSTARK_KEY", "").strip()
+          if not key:
+              sys.exit("LOSTARK_KEY 비밀값이 없습니다. Settings > Secrets and variables > Actions 에서 넣어주세요.")
+          names = list(dict.fromkeys(x.strip() for x in open("names.txt", encoding="utf-8-sig") if x.strip() and not x.startswith("#")))
+          num = lambda v: float(str(v or 0).replace(",", "") or 0)
+          chars, missing = {}, []
+          for n in names:
+              req = urllib.request.Request(f"{HOST}/armories/characters/{urllib.parse.quote(n)}/profiles",
+                  headers={"authorization": "bearer " + key, "accept": "application/json"})
+              d = None
+              for attempt in range(3):
+                  try:
+                      d = json.load(urllib.request.urlopen(req, timeout=30))
+                      break
+                  except urllib.error.HTTPError as e:
+                      if e.code in (401, 403):
+                          sys.exit(f"API 키가 거부됐습니다 ({e.code}). 키를 다시 확인해주세요.")
+                      if e.code == 404:
+                          break
+                      time.sleep(61 if e.code == 429 else 10)
+                  except OSError:
+                      time.sleep(10)
+              if d and num(d.get("ItemAvgLevel")):
+                  chars[n] = {"lv": num(d["ItemAvgLevel"]), "cp": num(d.get("CombatPower"))}
+              else:
+                  missing.append(n)
+              time.sleep(0.7)
+          print(f"성공 {len(chars)}명, 못 찾음: {missing}")
+          if not chars:
+              sys.exit("읽은 캐릭터가 없습니다. 점검 중이면 다음 실행 때 다시 시도합니다.")
+          json.dump({"at": int(time.time() * 1000), "chars": chars, "missing": missing},
+                    open("data.json", "w", encoding="utf-8"), ensure_ascii=False, indent=1)
+          PY
+          python3 /tmp/update.py
+      - name: 결과 저장
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data.json
+          git commit -m "레벨 전투력 업데이트"
+          git push
