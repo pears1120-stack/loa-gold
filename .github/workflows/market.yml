@@ -20,42 +20,60 @@ jobs:
           git fetch -q origin market && git show FETCH_HEAD:market.json > /tmp/old.json || echo '{}' > /tmp/old.json
           cat > /tmp/m.py <<'PY'
           import json, os, time, urllib.error, urllib.request
+          # 알림 받을 물품: (직업, 이름). 추가하려면 한 줄 더 넣기
+          WATCH = [
+              ("아르카나", "나스카 버블배스 상의"),
+              ("아르카나", "분홍 나비의 여신 머리"),
+              ("가디언나이트", "마법학회 교복 B 머리"),
+              ("가디언나이트", "아쿠아 웨어 머리"),
+          ]
           HOST = os.environ.get("LOSTARK_HOST", "https://developer-lostark.game.onstove.com")
-          WORDS = ["나스카", "버블배스", "상의"]
           old = json.load(open("/tmp/old.json"))
-          def find(q):
-              body = {"Sort": "CURRENT_MIN_PRICE", "CategoryCode": 20000, "CharacterClass": "아르카나",
-                      "ItemName": q, "PageNo": 1, "SortCondition": "ASC"}
+          def page(cls, q, n):
+              body = {"Sort": "CURRENT_MIN_PRICE", "CategoryCode": 20000, "CharacterClass": cls,
+                      "ItemName": q, "PageNo": n, "SortCondition": "ASC"}
               for t in range(3):
                   try:
                       r = urllib.request.Request(HOST + "/markets/items", json.dumps(body).encode(), {
                           "authorization": "bearer " + os.environ["LOSTARK_KEY"].strip(),
                           "accept": "application/json", "content-type": "application/json"})
-                      return json.load(urllib.request.urlopen(r, timeout=30)).get("Items") or []
+                      return json.load(urllib.request.urlopen(r, timeout=30))
                   except urllib.error.HTTPError as e:
                       if t == 2 or e.code in (400, 401, 403): raise
                       time.sleep(61 if e.code == 429 else 10)
                   except OSError:
                       if t == 2: raise
                       time.sleep(10)
-          hit = lambda i: all(w in i["Name"].replace(" ", "") for w in WORDS)
-          new = {"at": int(time.time()), "error": None, "items": old.get("items", []),
-                 "near": old.get("near", []), "events": old.get("events", [])}
-          try:
-              near = {}
-              for q in ["버블배스", "버블 배스", "나스카"]:
-                  for i in find(q): near[i["Id"]] = i
-                  if any(map(hit, near.values())): break
-              new["items"] = [i for i in near.values() if hit(i)]
-              new["near"] = [i["Name"] for i in near.values()][:30]
-              was = {i["Id"]: i.get("CurrentMinPrice") or 0 for i in old.get("items", [])}
-              for i in new["items"]:
-                  p, b = i.get("CurrentMinPrice") or 0, was.get(i["Id"], 0)
-                  if p and (not b or p < b):
-                      new["events"].append({"at": new["at"], "name": i["Name"], "price": p, "before": b})
-              new["events"] = new["events"][-50:]
-          except Exception as e:
-              new["error"] = f"{type(e).__name__}: {e}"
+          def find(cls, q):
+              out = {}
+              for n in range(1, 6):
+                  d = page(cls, q, n)
+                  got = d.get("Items") or []
+                  out.update({i["Id"]: i for i in got})
+                  if not got or len(out) >= (d.get("TotalCount") or 0): break
+              return list(out.values())
+          flat = lambda s: s.replace(" ", "").lower()
+          now = int(time.time())
+          new = {"at": now, "error": None, "items": [], "near": {}, "events": old.get("events", [])}
+          for cls, name in WATCH:
+              key = cls + " | " + name
+              before = [i for i in old.get("items", []) if i.get("watch") == key]
+              try:
+                  w = name.split()
+                  got = find(cls, " ".join(w[:2])) or find(cls, w[0])
+                  hits = [dict(i, watch=key) for i in got if flat(name) in flat(i["Name"])]
+                  new["near"][key] = [i["Name"] for i in got][:50]
+                  was = {i["Id"]: i.get("CurrentMinPrice") or 0 for i in before}
+                  for i in hits:
+                      p, b = i.get("CurrentMinPrice") or 0, was.get(i["Id"], 0)
+                      if p and (not b or p <= b * 0.9):
+                          new["events"].append({"at": now, "class": cls, "name": i["Name"],
+                                                "grade": i.get("Grade"), "price": p, "before": b})
+                  new["items"] += hits
+              except Exception as e:
+                  new["items"] += before
+                  new["error"] = f"{key}: {type(e).__name__}: {e}"
+          new["events"] = new["events"][-50:]
           json.dump(new, open("market.json", "w"), ensure_ascii=False, indent=1)
           print(open("market.json").read())
           PY
